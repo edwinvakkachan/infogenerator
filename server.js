@@ -3,6 +3,8 @@ import "dotenv/config";
 import { MongoClient } from "mongodb";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 // ============================================================
 // CONFIGURATION
@@ -45,6 +47,7 @@ if (!Number.isFinite(INTERVAL) || INTERVAL < 1000) {
 }
 
 const client = new MongoClient(MONGODB_URI);
+const execFileAsync = promisify(execFile);
 
 let collection;
 let stopping = false;
@@ -591,12 +594,63 @@ function xmlEscape(value) {
     .replace(/'/g, "&apos;");
 }
 
-function createNfo(id, date) {
+async function getVideoMetadata(id, mediaPath) {
+  const infoPath = `${mediaPath.slice(0, mediaPath.length - path.extname(mediaPath).length)}.info.json`;
+
+  try {
+    const info = JSON.parse(await fs.readFile(infoPath, "utf8"));
+    if (info.id === id && info.title) return info;
+  } catch {
+    // Fetch metadata below when no usable local yt-dlp JSON exists.
+  }
+
+  try {
+    const { stdout } = await execFileAsync("yt-dlp", [
+      "--skip-download",
+      "--no-warnings",
+      "--no-progress",
+      "--write-info-json",
+      "--write-thumbnail",
+      "--convert-thumbnails", "jpg",
+      "--output", mediaPath.slice(0, mediaPath.length - path.extname(mediaPath).length),
+      `https://www.youtube.com/watch?v=${id}`
+    ], { timeout: 120000, maxBuffer: 10 * 1024 * 1024 });
+    void stdout;
+    return JSON.parse(await fs.readFile(infoPath, "utf8"));
+  } catch (error) {
+    log("warn", `Metadata fetch failed for ${id}: ${error.message}`);
+    return { id, title: id };
+  }
+}
+
+function createNfo(id, date, metadata = {}) {
+  const title = metadata.title || id;
+  const description = metadata.description || "";
+  const channel = metadata.channel || metadata.uploader || "";
+  const uploadDate = /^\d{8}$/.test(metadata.upload_date || "")
+    ? `${metadata.upload_date.slice(0, 4)}-${metadata.upload_date.slice(4, 6)}-${metadata.upload_date.slice(6, 8)}`
+    : "";
+  const year = uploadDate ? uploadDate.slice(0, 4) : "";
+  const categories = [...new Set(Array.isArray(metadata.categories) ? metadata.categories : [])];
+  const tags = [...new Set(Array.isArray(metadata.tags) ? metadata.tags : [])];
+  const runtime = Number(metadata.duration);
+  const genres = categories.map(value => `  <genre>${xmlEscape(value)}</genre>`).join("\n");
+  const tagXml = tags.map(value => `  <tag>${xmlEscape(value)}</tag>`).join("\n");
+
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <episodedetails>
-  <title>${xmlEscape(id)}</title>
+  <title>${xmlEscape(title)}</title>
+  <originaltitle>${xmlEscape(title)}</originaltitle>
+  <sorttitle>${xmlEscape(title)}</sorttitle>
+  <plot>${xmlEscape(description)}</plot>
+  <outline>${xmlEscape(description)}</outline>
+  <studio>${xmlEscape(channel)}</studio>
+  <aired>${uploadDate}</aired>
+  <premiered>${uploadDate}</premiered>
   <dateadded>${formatNfoDate(date)}</dateadded>
-  <uniqueid type="youtube" default="true">${id}</uniqueid>
+  <year>${year}</year>
+${Number.isFinite(runtime) && runtime > 0 ? `  <runtime>${Math.floor(runtime / 60)}</runtime>\n` : ""}  <uniqueid type="youtube" default="true">${xmlEscape(id)}</uniqueid>
+${genres}${genres && tagXml ? "\n" : ""}${tagXml}${genres || tagXml ? "\n" : ""}  <lockdata>false</lockdata>
 </episodedetails>
 `;
 }
@@ -725,9 +779,10 @@ async function processRecord(record, locatedPath = null) {
     result = "would-create";
   } else {
     try {
+      const metadata = await getVideoMetadata(id, media);
       await fs.writeFile(
         nfo,
-        createNfo(id, date),
+        createNfo(id, date, metadata),
         { encoding: "utf8", flag: "wx" }
       );
 
