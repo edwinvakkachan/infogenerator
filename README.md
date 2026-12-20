@@ -2,6 +2,8 @@
 
 This service syncs TubeArchivist download timestamps to MongoDB and creates Jellyfin episode NFO files beside downloaded videos. It enriches new NFO files from local yt-dlp info JSON or fetches metadata with yt-dlp. It downloads thumbnails and converts them to JPG, and writes channel `tvshow.nfo` plus `folder.jpg` artwork. MongoDB records each video’s processing status and paths so completed records are skipped on later cycles; failed or incomplete records are retried.
 
+After a complete TubeArchivist pagination scan, MongoDB video records whose valid YouTube IDs are absent from TubeArchivist are deleted. Cleanup is skipped if pagination is incomplete, capped, interrupted, or returns no valid IDs.
+
 ## Date added
 
 `<dateadded>` always comes from TubeArchivist's `date_downloaded` value, stored as `dateDownloaded`/`downloadedAt` in MongoDB. It does not use the media file's creation or modification time. Values are written in UTC as `YYYY-MM-DD HH:mm:ss`, for example:

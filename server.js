@@ -191,6 +191,7 @@ async function getVideos() {
 
   let page = 0;
   let expectedTotal = null;
+  let maxHitsReached = false;
 
   while (!stopping) {
     if (visited.has(page)) break;
@@ -203,6 +204,7 @@ async function getVideos() {
     const { batch, pagination } = unpackPage(data);
 
     if (pagination) {
+      maxHitsReached ||= pagination.max_hits === true;
       const total = Number(pagination.total_hits);
 
       if (Number.isFinite(total) && total >= 0) {
@@ -268,14 +270,32 @@ async function getVideos() {
     expectedTotal !== null &&
     byId.size < expectedTotal
   ) {
-    log(
-      "warn",
-      `API reports ${expectedTotal} videos; collected ${byId.size}. ` +
-      "Check pagination."
-    );
+    throw new Error(`TubeArchivist pagination incomplete: expected ${expectedTotal} videos, collected ${byId.size}; refusing stale-record cleanup.`);
   }
 
+  if (maxHitsReached) {
+    throw new Error("TubeArchivist reports the result limit was reached; refusing stale-record cleanup.");
+  }
+
+  if (stopping) throw new Error("TubeArchivist scan interrupted; refusing stale-record cleanup.");
+
   return [...byId.values()];
+}
+
+async function removeRecordsMissingFromTubeArchivist(videos) {
+  const youtubeIds = [...new Set(videos.map(video => video.youtube_id || video.id).filter(validId))];
+  if (!youtubeIds.length) {
+    throw new Error("TubeArchivist returned no valid video IDs; refusing to delete MongoDB records.");
+  }
+
+  const result = await collection.deleteMany({
+    youtubeId: {
+      $type: "string",
+      $regex: /^[A-Za-z0-9_-]{11}$/,
+      $nin: youtubeIds
+    }
+  });
+  log("info", `Removed ${result.deletedCount} MongoDB video record(s) no longer present in TubeArchivist.`);
 }
 
 // ============================================================
@@ -333,6 +353,7 @@ async function syncNewRecords() {
   );
 
   const videos = await getVideos();
+  await removeRecordsMissingFromTubeArchivist(videos);
 
   let details = 0;
   let saved = 0;
