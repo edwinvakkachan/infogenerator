@@ -12,6 +12,12 @@ This service syncs TubeArchivist download timestamps to MongoDB and creates Jell
 
 Existing NFO files are preserved when `OVERWRITE_NFO=false`. When overwriting is enabled, the generator updates their `dateadded` element while leaving other metadata intact. Video thumbnails are saved as `<youtube-id>.jpg`. Channel NFO and artwork are written into the video’s containing folder.
 
+## Season and episode numbering
+
+New NFOs use the current date in `Asia/Kolkata` as the season in `MMDD` form (for example, January 5 is stored as `105`). Episode numbers start at 1 and increment within each media folder and season by checking the existing NFO files. Valid season and episode numbers already present in a video NFO are preserved. Normal processing fills missing number tags without changing other NFO metadata.
+
+Set `REGENERATE_NFO=true` to rebuild NFOs for all MongoDB records that have a download timestamp and media path. Existing `dateadded` and valid season/episode numbers are preserved during regeneration. Set `DRY_RUN=false` to write the changes. Turn `REGENERATE_NFO` back to `false` after the regeneration pass so completed records return to the normal queue behavior.
+
 ## Configuration
 
 Copy `.env.example` to `.env` and set the TubeArchivist URL/API token, MongoDB URI, and media host path. `DRY_RUN` defaults to `true`; set it to `false` to write NFO files and update processing state. Set `OVERWRITE_NFO=true` to update dates in existing NFO files.

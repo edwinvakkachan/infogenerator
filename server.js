@@ -19,12 +19,14 @@ const {
   MEDIA_ROOT = "/youtube",
   CHECK_INTERVAL_MS = "1800000",
   OVERWRITE_NFO = "true",
+  REGENERATE_NFO = "false",
   DRY_RUN = "true",
   LOG_LEVEL = "info"
 } = process.env;
 
 const INTERVAL = Number(CHECK_INTERVAL_MS);
 const OVERWRITE = OVERWRITE_NFO.toLowerCase() === "true";
+const REGENERATE = REGENERATE_NFO.toLowerCase() === "true";
 const DRY = DRY_RUN.toLowerCase() === "true";
 const ROOT = path.resolve(MEDIA_ROOT);
 
@@ -558,7 +560,63 @@ async function ensureChannelFiles(folder, metadata, videoBase) {
   }
 }
 
-function createNfo(id, date, metadata = {}) {
+function getCurrentIndianMonthDay() {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata", month: "2-digit", day: "2-digit"
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return Number(`${values.month}${values.day}`);
+}
+
+function readSeasonEpisode(xml) {
+  const season = Number(xml.match(/<season\b[^>]*>\s*(\d+)\s*<\/season>/i)?.[1]);
+  const episode = Number(xml.match(/<episode\b[^>]*>\s*(\d+)\s*<\/episode>/i)?.[1]);
+  return {
+    season: Number.isInteger(season) && season >= 0 ? season : null,
+    episode: Number.isInteger(episode) && episode > 0 ? episode : null
+  };
+}
+
+async function getEpisodeNumber(folderPath, nfoPath, season) {
+  try {
+    const existing = readSeasonEpisode(await fs.readFile(nfoPath, "utf8"));
+    if (existing.season === season && existing.episode) return existing.episode;
+  } catch {
+    // Missing, unreadable, or malformed NFO files are safely ignored.
+  }
+
+  let filenames;
+  try {
+    filenames = await fs.readdir(folderPath);
+  } catch {
+    return 1;
+  }
+
+  let highestEpisode = 0;
+  for (const filename of filenames) {
+    if (!filename.toLowerCase().endsWith(".nfo")) continue;
+    const candidatePath = path.join(folderPath, filename);
+    if (candidatePath === nfoPath) continue;
+    try {
+      const candidate = readSeasonEpisode(await fs.readFile(candidatePath, "utf8"));
+      if (candidate.season === season && candidate.episode) {
+        highestEpisode = Math.max(highestEpisode, candidate.episode);
+      }
+    } catch {
+      // Ignore malformed or unreadable NFO files.
+    }
+  }
+  return highestEpisode + 1;
+}
+
+async function assignSeasonEpisode(folderPath, nfoPath, existingXml = "") {
+  const existing = readSeasonEpisode(existingXml);
+  if (existing.season !== null && existing.episode !== null) return existing;
+  const season = existing.season ?? getCurrentIndianMonthDay();
+  return { season, episode: await getEpisodeNumber(folderPath, nfoPath, season) };
+}
+
+function createNfo(id, date, metadata = {}, season, episode) {
   const title = metadata.title || id;
   const description = metadata.description || "";
   const channel = metadata.channel || metadata.uploader || "";
@@ -582,25 +640,17 @@ function createNfo(id, date, metadata = {}) {
   <studio>${xmlEscape(channel)}</studio>
   <aired>${uploadDate}</aired>
   <premiered>${uploadDate}</premiered>
-  <dateadded>${formatNfoDate(date)}</dateadded>
+  <dateadded>${typeof date === "string" ? xmlEscape(date) : formatNfoDate(date)}</dateadded>
   <year>${year}</year>
+  <season>${season}</season>
+  <episode>${episode}</episode>
 ${Number.isFinite(runtime) && runtime > 0 ? `  <runtime>${Math.floor(runtime / 60)}</runtime>\n` : ""}  <uniqueid type="youtube" default="true">${xmlEscape(id)}</uniqueid>
 ${genres}${genres && tagXml ? "\n" : ""}${tagXml}${genres || tagXml ? "\n" : ""}  <lockdata>false</lockdata>
 </episodedetails>
 `;
 }
 
-function updateNfo(xml, date) {
-  const tag = `<dateadded>${formatNfoDate(date)}</dateadded>`;
-  const pattern = /<dateadded\b[^>]*>[\s\S]*?<\/dateadded>/i;
-
-  if (pattern.test(xml)) {
-    return {
-      ok: true,
-      content: xml.replace(pattern, tag)
-    };
-  }
-
+function updateNfo(xml, date, season, episode, updateDate) {
   const root = /<([A-Za-z_][\w:.-]*)(?:\s[^>]*)?>/.exec(xml);
 
   if (!root) {
@@ -610,16 +660,28 @@ function updateNfo(xml, date) {
     };
   }
 
-  const at = root.index + root[0].length;
-
-  return {
-    ok: true,
-    content:
-      xml.slice(0, at) +
-      "\n  " +
-      tag +
-      xml.slice(at)
-  };
+  let content = xml;
+  const values = { season, episode };
+  if (updateDate) values.dateadded = formatNfoDate(date);
+  for (const [name, value] of Object.entries(values)) {
+    const tag = `<${name}>${xmlEscape(value)}</${name}>`;
+    const pattern = new RegExp(`<${name}\\b[^>]*>[\\s\\S]*?<\\/${name}>`, "i");
+    if (pattern.test(content)) {
+      const current = content.match(pattern)?.[0];
+      const currentValue = current?.replace(new RegExp(`^<${name}\\b[^>]*>|<\\/${name}>$`, "gi"), "").trim();
+      if (name === "season" || name === "episode") {
+        if (Number(currentValue) === Number(value)) continue;
+      } else if (currentValue === String(value)) {
+        continue;
+      }
+      content = content.replace(pattern, tag);
+    } else {
+      const currentRoot = /<([A-Za-z_][\w:.-]*)(?:\s[^>]*)?>/.exec(content);
+      const at = currentRoot.index + currentRoot[0].length;
+      content = content.slice(0, at) + `\n  ${tag}` + content.slice(at);
+    }
+  }
+  return { ok: true, content };
 }
 
 // ============================================================
@@ -677,29 +739,32 @@ async function processRecord(record) {
     if (error.code !== "ENOENT") throw error;
   }
 
+  const numbering = await assignSeasonEpisode(path.dirname(nfo), nfo, old || "");
   let result;
 
   if (old !== null) {
-    if (!OVERWRITE) {
-      log("info", `Preserving existing NFO: ${nfoPath}`);
-      result = "preserved";
+    if (REGENERATE) {
+      if (DRY) {
+        log("info", `[DRY RUN] Would regenerate ${nfoPath} with season=${numbering.season}, episode=${numbering.episode}`);
+        result = "would-update";
+      } else {
+        const oldDateAdded = old.match(/<dateadded\b[^>]*>([\s\S]*?)<\/dateadded>/i)?.[1]?.trim();
+        await fs.writeFile(nfo, createNfo(id, oldDateAdded || date, metadata, numbering.season, numbering.episode), "utf8");
+        log("info", `Regenerated NFO: ${nfoPath}`);
+        result = "updated";
+      }
     } else {
-      const updated = updateNfo(old, date);
-
+      const updated = updateNfo(old, date, numbering.season, numbering.episode, OVERWRITE);
       if (!updated.ok) {
         log("warn", `Cannot safely edit ${nfoPath}: ${updated.reason}`);
         return "invalid-nfo";
       }
 
       if (updated.content === old) {
-        log("debug", `NFO date already correct: ${nfoPath}`);
+        log("debug", `NFO already has dateadded and episode numbers: ${nfoPath}`);
         result = "unchanged";
       } else if (DRY) {
-        log(
-          "info",
-          `[DRY RUN] Would update ${nfoPath}; ` +
-          `dateadded=${formatNfoDate(date)}`
-        );
+        log("info", `[DRY RUN] Would update ${nfoPath}; season=${numbering.season}, episode=${numbering.episode}`);
         result = "would-update";
       } else {
         await fs.writeFile(nfo, updated.content, "utf8");
@@ -708,17 +773,13 @@ async function processRecord(record) {
       }
     }
   } else if (DRY) {
-    log(
-      "info",
-      `[DRY RUN] Would create ${nfoPath}; ` +
-      `dateadded=${formatNfoDate(date)}`
-    );
+    log("info", `[DRY RUN] Would create ${nfoPath}; dateadded=${formatNfoDate(date)}, season=${numbering.season}, episode=${numbering.episode}`);
     result = "would-create";
   } else {
     try {
       await fs.writeFile(
         nfo,
-        createNfo(id, date, metadata),
+        createNfo(id, date, metadata, numbering.season, numbering.episode),
         { encoding: "utf8", flag: "wx" }
       );
 
@@ -780,23 +841,26 @@ async function processRecord(record) {
 async function processPending() {
   log("info", "Querying MongoDB for pending NFO work...");
 
+  const pendingClauses = [
+    {
+      $or: [
+        { downloadedAt: { $exists: true, $ne: null } },
+        { dateDownloaded: { $exists: true, $ne: null } }
+      ]
+    }
+  ];
+  if (!REGENERATE) {
+    pendingClauses.push({
+      $or: [
+        { nfoProcessed: { $ne: true } },
+        { mediaPath: { $exists: false } },
+        { mediaPath: null }
+      ]
+    });
+  }
   const pending = await collection.find({
     youtubeId: { $exists: true, $ne: null },
-    $and: [
-      {
-        $or: [
-          { nfoProcessed: { $ne: true } },
-          { mediaPath: { $exists: false } },
-          { mediaPath: null }
-        ]
-      },
-      {
-        $or: [
-          { downloadedAt: { $exists: true, $ne: null } },
-          { dateDownloaded: { $exists: true, $ne: null } }
-        ]
-      }
-    ]
+    $and: pendingClauses
   }).toArray();
 
   log("info", `Pending records found: ${pending.length}`);
