@@ -20,7 +20,6 @@ const {
   CHECK_INTERVAL_MS = "1800000",
   OVERWRITE_NFO = "true",
   DRY_RUN = "true",
-  VIDEO_EXTENSIONS = ".mp4,.mkv,.webm,.m4v,.mov",
   LOG_LEVEL = "info"
 } = process.env;
 
@@ -28,12 +27,6 @@ const INTERVAL = Number(CHECK_INTERVAL_MS);
 const OVERWRITE = OVERWRITE_NFO.toLowerCase() === "true";
 const DRY = DRY_RUN.toLowerCase() === "true";
 const ROOT = path.resolve(MEDIA_ROOT);
-
-const EXTENSIONS = new Set(
-  VIDEO_EXTENSIONS.split(",")
-    .map(x => x.trim().toLowerCase())
-    .filter(Boolean)
-);
 
 const LEVEL = { debug: 10, info: 20, warn: 30, error: 40 };
 const CURRENT_LEVEL = LEVEL[String(LOG_LEVEL).toLowerCase()] ?? 20;
@@ -429,129 +422,6 @@ async function syncNewRecords() {
 }
 
 // ============================================================
-// FIND YOUTUBE ID IN FILENAME OR INFO.JSON
-// ============================================================
-
-function extractId(filename) {
-  const stem = path.parse(filename).name;
-
-  if (validId(stem)) return stem;
-
-  const matches = [
-    ...stem.matchAll(/\[([A-Za-z0-9_-]{11})\]/g)
-  ];
-
-  return matches.length === 1 ? matches[0][1] : null;
-}
-
-async function idFromInfo(infoPath) {
-  try {
-    const info = JSON.parse(
-      await fs.readFile(infoPath, "utf8")
-    );
-
-    const id = info.id || info.youtube_id || info.youtubeId;
-
-    return validId(id) ? id : null;
-  } catch {
-    return null;
-  }
-}
-
-// ============================================================
-// SEARCH ONLY FOR VIDEOS THAT NEED A PATH
-// ============================================================
-
-async function locateVideos(requested) {
-  const found = new Map();
-
-  if (!requested.size) return found;
-
-  let directories = 0;
-  let videoFiles = 0;
-
-  log(
-    "info",
-    `Searching media tree for ${requested.size} video(s) needing paths.`
-  );
-
-  async function walk(directory) {
-    if (stopping || found.size >= requested.size) return;
-
-    let entries;
-
-    try {
-      entries = await fs.readdir(
-        directory,
-        { withFileTypes: true }
-      );
-    } catch (error) {
-      log(
-        "warn",
-        `Cannot read directory ${directory}: ${error.message}`
-      );
-      return;
-    }
-
-    directories++;
-
-    for (const entry of entries) {
-      if (stopping || found.size >= requested.size) return;
-
-      const fullPath = path.join(directory, entry.name);
-
-      if (entry.isDirectory()) {
-        await walk(fullPath);
-        continue;
-      }
-
-      if (!entry.isFile()) continue;
-
-      const extension = path.extname(entry.name).toLowerCase();
-
-      if (!EXTENSIONS.has(extension)) continue;
-
-      videoFiles++;
-
-      let id = extractId(entry.name);
-
-      if (!id) {
-        id = await idFromInfo(
-          path.join(
-            directory,
-            `${path.parse(entry.name).name}.info.json`
-          )
-        );
-      }
-
-      if (
-        id &&
-        requested.has(id) &&
-        !found.has(id)
-      ) {
-        found.set(id, fullPath);
-
-        log(
-          "info",
-          `Located ${id}: ${relativeMediaPath(fullPath)}`
-        );
-      }
-    }
-  }
-
-  await walk(ROOT);
-
-  log("info", "Path search summary", {
-    directories,
-    videoFiles,
-    found: found.size,
-    requested: requested.size
-  });
-
-  return found;
-}
-
-// ============================================================
 // NFO DATE AND XML HELPERS
 // ============================================================
 
@@ -742,7 +612,7 @@ function updateNfo(xml, date) {
 // PROCESS ONE VIDEO AND SAVE ITS PATHS
 // ============================================================
 
-async function processRecord(record, locatedPath = null) {
+async function processRecord(record) {
   const id = record.youtubeId;
   const date = dateFor(record);
 
@@ -763,7 +633,7 @@ async function processRecord(record, locatedPath = null) {
       );
     }
 
-    media = locatedPath || null;
+    media = null;
   }
 
   if (!media || !(await isFile(media))) {
@@ -917,26 +787,7 @@ async function processPending() {
 
   log("info", `Pending records found: ${pending.length}`);
 
-  const requested = new Set();
-  const usablePaths = new Map();
-
-  for (const record of pending) {
-    const stored = absoluteMediaPath(record.mediaPath);
-
-    if (stored && await isFile(stored)) {
-      usablePaths.set(record.youtubeId, stored);
-    } else {
-      requested.add(record.youtubeId);
-    }
-  }
-
-  log(
-    "info",
-    `Stored paths valid=${usablePaths.size}; ` +
-    `path lookup required=${requested.size}`
-  );
-
-  const located = await locateVideos(requested);
+  log("info", "Resolving media files from MongoDB mediaPath values.");
 
   const stats = {
     created: 0,
@@ -969,12 +820,7 @@ async function processPending() {
     try {
       log("info", `Processing video ${record.youtubeId}`);
 
-      const result = await processRecord(
-        record,
-        usablePaths.get(record.youtubeId) ||
-          located.get(record.youtubeId) ||
-          null
-      );
+      const result = await processRecord(record);
 
       if (statMap[result]) {
         stats[statMap[result]]++;
