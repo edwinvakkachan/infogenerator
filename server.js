@@ -283,31 +283,40 @@ async function getVideos() {
 function normalize(video) {
   const youtubeId = video.youtube_id || video.id;
   const raw = video.date_downloaded;
+  let dateDownloaded = null;
+  let downloadedAt = null;
 
-  if (
-    !validId(youtubeId) ||
-    raw === null ||
-    raw === undefined ||
-    raw === ""
-  ) {
-    return null;
+  if (raw !== null && raw !== undefined && raw !== "") {
+    dateDownloaded = Number(raw);
+    downloadedAt = new Date(dateDownloaded * 1000);
+    if (!Number.isFinite(dateDownloaded) || dateDownloaded <= 0 || Number.isNaN(downloadedAt.getTime())) {
+      dateDownloaded = null;
+      downloadedAt = null;
+    }
   }
 
-  const dateDownloaded = Number(raw);
-  const downloadedAt = new Date(dateDownloaded * 1000);
-
-  if (
-    !Number.isFinite(dateDownloaded) ||
-    dateDownloaded <= 0 ||
-    Number.isNaN(downloadedAt.getTime())
-  ) {
-    return null;
+  const mediaUrl = video.media_url || video.mediaUrl || "";
+  let mediaPath = null;
+  if (typeof mediaUrl === "string" && mediaUrl) {
+    try {
+      const pathname = mediaUrl.startsWith("http") ? new URL(mediaUrl).pathname : mediaUrl;
+      const parts = pathname.replace(/\\/g, "/").split("/").filter(Boolean);
+      const filename = parts.at(-1) || "";
+      if (filename.startsWith(`${youtubeId}.`) && parts.length >= 2) {
+        // TubeArchivist exposes media_url as /youtube/<channel-id>/<video-id>.<ext>.
+        mediaPath = path.posix.join(parts.at(-2), filename);
+      }
+    } catch {
+      mediaPath = null;
+    }
   }
 
+  if (!validId(youtubeId) || (!downloadedAt && !mediaPath)) return null;
   return {
     youtubeId,
     dateDownloaded,
-    downloadedAt
+    downloadedAt,
+    mediaPath
   };
 }
 
@@ -344,7 +353,8 @@ async function syncNewRecords() {
         projection: {
           _id: 1,
           dateDownloaded: 1,
-          downloadedAt: 1
+          downloadedAt: 1,
+          mediaPath: 1
         }
       }
     );
@@ -355,7 +365,9 @@ async function syncNewRecords() {
         existing.dateDownloaded != null
       );
 
-    if (hasTimestamp) {
+    const hasMediaPath = Boolean(existing?.mediaPath);
+
+    if (hasTimestamp && hasMediaPath) {
       log(
         "debug",
         `Timestamp already stored for ${id}; skipping detail request.`
@@ -377,19 +389,25 @@ async function syncNewRecords() {
       if (!normalized) {
         log(
           "warn",
-          `${id}: date_downloaded missing or invalid; retrying later.`
+          `${id}: timestamp and media URL are missing or invalid; retrying later.`
         );
         skipped++;
         continue;
       }
 
+      const fields = {};
+      if (!hasTimestamp && normalized.downloadedAt) {
+        fields.dateDownloaded = normalized.dateDownloaded;
+        fields.downloadedAt = normalized.downloadedAt;
+      }
+      if (!hasMediaPath && normalized.mediaPath) {
+        fields.mediaPath = normalized.mediaPath;
+      }
+
       await collection.updateOne(
         { youtubeId: id },
         {
-          $set: {
-            dateDownloaded: normalized.dateDownloaded,
-            downloadedAt: normalized.downloadedAt
-          },
+          $set: fields,
           $setOnInsert: {
             youtubeId: id,
             nfoProcessed: false,
@@ -401,11 +419,7 @@ async function syncNewRecords() {
 
       saved++;
 
-      log(
-        "info",
-        `Stored timestamp for ${id}: ` +
-        normalized.downloadedAt.toISOString()
-      );
+      log("info", `Enriched ${id}: ${Object.keys(fields).join(", ")}`);
     } catch (error) {
       failed++;
       log("error", `Timestamp sync failed for ${id}: ${error.message}`);
