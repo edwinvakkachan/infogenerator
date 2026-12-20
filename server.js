@@ -599,7 +599,13 @@ async function getVideoMetadata(id, mediaPath) {
 
   try {
     const info = JSON.parse(await fs.readFile(infoPath, "utf8"));
-    if (info.id === id && info.title) return info;
+    if (info.id === id && info.title) {
+      const base = infoPath.slice(0, -".info.json".length);
+      const hasThumbnail = await Promise.any(
+        ["jpg", "webp", "png", "jpeg"].map(extension => fs.access(`${base}.${extension}`))
+      ).then(() => true, () => false);
+      if (hasThumbnail) return info;
+    }
   } catch {
     // Fetch metadata below when no usable local yt-dlp JSON exists.
   }
@@ -618,8 +624,53 @@ async function getVideoMetadata(id, mediaPath) {
     void stdout;
     return JSON.parse(await fs.readFile(infoPath, "utf8"));
   } catch (error) {
-    log("warn", `Metadata fetch failed for ${id}: ${error.message}`);
-    return { id, title: id };
+    throw new Error(`Metadata fetch failed for ${id}: ${error.message}`);
+  }
+}
+
+async function makeJpg(source, destination) {
+  try {
+    await fs.access(destination);
+    return true;
+  } catch {
+    // Convert the first available downloaded thumbnail below.
+  }
+  for (const extension of ["webp", "png", "jpeg", "jpg"]) {
+    const input = `${source}.${extension}`;
+    try {
+      await fs.access(input);
+      await execFileAsync("ffmpeg", ["-y", "-i", input, "-frames:v", "1", destination], {
+        timeout: 60000,
+        maxBuffer: 2 * 1024 * 1024
+      });
+      return true;
+    } catch (error) {
+      if (error.code !== "ENOENT") log("warn", `Thumbnail conversion failed: ${error.message}`);
+    }
+  }
+  return false;
+}
+
+function createChannelNfo(metadata, channelId) {
+  const name = metadata.channel || metadata.uploader || channelId;
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<tvshow>\n  <title>${xmlEscape(name)}</title>\n  <sorttitle>${xmlEscape(name)}</sorttitle>\n  <plot>${xmlEscape(metadata.channel_description || "")}</plot>\n  <studio>YouTube</studio>\n  <uniqueid type="youtube" default="true">${xmlEscape(channelId)}</uniqueid>\n  <genre>YouTube</genre>\n</tvshow>\n`;
+}
+
+async function ensureChannelFiles(folder, metadata, videoBase) {
+  const channelId = metadata.channel_id || metadata.uploader_id;
+  if (!channelId) return;
+  const channelNfo = path.join(folder, "tvshow.nfo");
+  try {
+    await fs.access(channelNfo);
+  } catch {
+    await fs.writeFile(channelNfo, createChannelNfo(metadata, channelId), { flag: "wx" });
+    log("info", `Created channel NFO: ${relativeMediaPath(channelNfo)}`);
+  }
+  const folderJpg = path.join(folder, "folder.jpg");
+  // yt-dlp's video thumbnail is used as a fallback channel image when no
+  // channel avatar was supplied alongside the downloaded media.
+  if (await makeJpg(videoBase, folderJpg)) {
+    log("info", `Ensured channel artwork: ${relativeMediaPath(folderJpg)}`);
   }
 }
 
@@ -731,6 +782,8 @@ async function processRecord(record, locatedPath = null) {
   );
 
   const nfoPath = relativeMediaPath(nfo);
+  const videoBase = path.join(path.dirname(media), path.basename(media, path.extname(media)));
+  const metadata = DRY ? null : await getVideoMetadata(id, media);
 
   let old = null;
 
@@ -779,7 +832,6 @@ async function processRecord(record, locatedPath = null) {
     result = "would-create";
   } else {
     try {
-      const metadata = await getVideoMetadata(id, media);
       await fs.writeFile(
         nfo,
         createNfo(id, date, metadata),
@@ -797,6 +849,11 @@ async function processRecord(record, locatedPath = null) {
     }
   }
 
+  if (!DRY && metadata) {
+    await makeJpg(videoBase, `${videoBase}.jpg`);
+    await ensureChannelFiles(path.dirname(media), metadata, videoBase);
+  }
+
   // Store relative paths so host mount changes do not break the DB.
   const fields = {
     mediaPath,
@@ -804,17 +861,21 @@ async function processRecord(record, locatedPath = null) {
     lastPathCheckAt: new Date()
   };
 
+  const thumbnailExists = DRY || await isFile(`${videoBase}.jpg`);
+  const channelNfoExists = DRY || !metadata?.channel_id && !metadata?.uploader_id || await isFile(path.join(path.dirname(media), "tvshow.nfo"));
   const completed = [
     "preserved",
     "unchanged",
     "updated",
     "created"
-  ].includes(result);
+  ].includes(result) && thumbnailExists && channelNfoExists;
 
   if (!DRY && completed) {
     fields.nfoProcessed = true;
     fields.nfoProcessedAt = new Date();
     fields.nfoStatus = result;
+    fields.thumbnailStatus = thumbnailExists ? "completed" : "pending";
+    fields.channelStatus = channelNfoExists ? "completed" : "pending";
   } else if (DRY) {
     fields.nfoProcessed = false;
     fields.nfoStatus = "dry-run";

@@ -1,6 +1,6 @@
 # TubeArchivist Jellyfin NFO generator
 
-This service syncs TubeArchivist download timestamps to MongoDB and creates Jellyfin episode NFO files beside downloaded videos. It also enriches newly created NFO files with metadata from a local yt-dlp info JSON file, or fetches that metadata with yt-dlp when needed.
+This service syncs TubeArchivist download timestamps to MongoDB and creates Jellyfin episode NFO files beside downloaded videos. It enriches new NFO files from local yt-dlp info JSON or fetches metadata with yt-dlp. It downloads thumbnails and converts them to JPG, and writes channel `tvshow.nfo` plus `folder.jpg` artwork. MongoDB records each video’s processing status and paths so completed records are skipped on later cycles; failed or incomplete records are retried.
 
 ## Date added
 
@@ -10,7 +10,7 @@ This service syncs TubeArchivist download timestamps to MongoDB and creates Jell
 <dateadded>2026-12-15 10:30:00</dateadded>
 ```
 
-Existing NFO files are preserved when `OVERWRITE_NFO=false`. When overwriting is enabled, the generator updates their `dateadded` element while leaving other metadata intact.
+Existing NFO files are preserved when `OVERWRITE_NFO=false`. When overwriting is enabled, the generator updates their `dateadded` element while leaving other metadata intact. Video thumbnails are saved as `<youtube-id>.jpg`. Channel NFO and artwork are written into the video’s containing folder.
 
 ## Configuration
 
