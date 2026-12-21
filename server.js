@@ -21,6 +21,11 @@ const {
   OVERWRITE_NFO = "true",
   REGENERATE_NFO = "false",
   DRY_RUN = "true",
+  YTDLP_DELAY_MIN_SECONDS = "5",
+  YTDLP_DELAY_MAX_SECONDS = "12",
+  YTDLP_SLEEP_REQUESTS = "1",
+  YTDLP_RETRIES = "3",
+  YTDLP_RETRY_SLEEP_SECONDS = "5",
   LOG_LEVEL = "info"
 } = process.env;
 
@@ -29,6 +34,8 @@ const OVERWRITE = OVERWRITE_NFO.toLowerCase() === "true";
 const REGENERATE = REGENERATE_NFO.toLowerCase() === "true";
 const DRY = DRY_RUN.toLowerCase() === "true";
 const ROOT = path.resolve(MEDIA_ROOT);
+const YTDLP_DELAY_MIN = Number(YTDLP_DELAY_MIN_SECONDS);
+const YTDLP_DELAY_MAX = Number(YTDLP_DELAY_MAX_SECONDS);
 
 const LEVEL = { debug: 10, info: 20, warn: 30, error: 40 };
 const CURRENT_LEVEL = LEVEL[String(LOG_LEVEL).toLowerCase()] ?? 20;
@@ -40,9 +47,16 @@ if (!MONGODB_URI) throw new Error("Missing MONGODB_URI in .env");
 if (!Number.isFinite(INTERVAL) || INTERVAL < 1000) {
   throw new Error("CHECK_INTERVAL_MS must be at least 1000");
 }
+if (!Number.isFinite(YTDLP_DELAY_MIN) || !Number.isFinite(YTDLP_DELAY_MAX) || YTDLP_DELAY_MIN < 0 || YTDLP_DELAY_MAX < YTDLP_DELAY_MIN) {
+  throw new Error("YTDLP delay settings must be non-negative and max must be >= min");
+}
 
 const client = new MongoClient(MONGODB_URI);
 const execFileAsync = promisify(execFile);
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 let collection;
 let stopping = false;
@@ -518,6 +532,9 @@ async function getVideoMetadata(id, mediaPath) {
   }
 
   try {
+    const waitSeconds = YTDLP_DELAY_MIN + Math.random() * (YTDLP_DELAY_MAX - YTDLP_DELAY_MIN);
+    log("info", `Waiting ${waitSeconds.toFixed(1)}s before yt-dlp request for ${id}.`);
+    await delay(waitSeconds * 1000);
     const { stdout } = await execFileAsync("yt-dlp", [
       "--skip-download",
       "--no-warnings",
@@ -525,6 +542,13 @@ async function getVideoMetadata(id, mediaPath) {
       "--write-info-json",
       "--write-thumbnail",
       "--convert-thumbnails", "jpg",
+      "--sleep-requests", YTDLP_SLEEP_REQUESTS,
+      "--sleep-interval", "2",
+      "--max-sleep-interval", "5",
+      "--retries", YTDLP_RETRIES,
+      "--extractor-retries", YTDLP_RETRIES,
+      "--retry-sleep", YTDLP_RETRY_SLEEP_SECONDS,
+      "--limit-rate", "2M",
       "--output", mediaPath.slice(0, mediaPath.length - path.extname(mediaPath).length),
       `https://www.youtube.com/watch?v=${id}`
     ], { timeout: 120000, maxBuffer: 10 * 1024 * 1024 });

@@ -4,6 +4,8 @@ This service syncs TubeArchivist download timestamps to MongoDB and creates Jell
 
 After a complete TubeArchivist pagination scan, MongoDB video records whose valid YouTube IDs are absent from TubeArchivist are deleted. Cleanup is skipped if pagination is incomplete, capped, interrupted, or returns no valid IDs.
 
+yt-dlp requests wait a random 5–12 seconds before each metadata fetch by default, with additional request and retry pauses. Configure `YTDLP_DELAY_MIN_SECONDS`, `YTDLP_DELAY_MAX_SECONDS`, `YTDLP_SLEEP_REQUESTS`, `YTDLP_RETRIES`, and `YTDLP_RETRY_SLEEP_SECONDS` to tune pacing.
+
 ## Date added
 
 `<dateadded>` always comes from TubeArchivist's `date_downloaded` value, stored as `dateDownloaded`/`downloadedAt` in MongoDB. It does not use the media file's creation or modification time. Values are written in UTC as `YYYY-MM-DD HH:mm:ss`, for example:
