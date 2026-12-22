@@ -3,6 +3,8 @@ import "dotenv/config";
 import { MongoClient } from "mongodb";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 // ============================================================
 // CONFIGURATION
@@ -17,21 +19,23 @@ const {
   MEDIA_ROOT = "/youtube",
   CHECK_INTERVAL_MS = "1800000",
   OVERWRITE_NFO = "true",
+  REGENERATE_NFO = "false",
   DRY_RUN = "true",
-  VIDEO_EXTENSIONS = ".mp4,.mkv,.webm,.m4v,.mov",
+  YTDLP_DELAY_MIN_SECONDS = "5",
+  YTDLP_DELAY_MAX_SECONDS = "12",
+  YTDLP_SLEEP_REQUESTS = "1",
+  YTDLP_RETRIES = "3",
+  YTDLP_RETRY_SLEEP_SECONDS = "5",
   LOG_LEVEL = "info"
 } = process.env;
 
 const INTERVAL = Number(CHECK_INTERVAL_MS);
 const OVERWRITE = OVERWRITE_NFO.toLowerCase() === "true";
+const REGENERATE = REGENERATE_NFO.toLowerCase() === "true";
 const DRY = DRY_RUN.toLowerCase() === "true";
 const ROOT = path.resolve(MEDIA_ROOT);
-
-const EXTENSIONS = new Set(
-  VIDEO_EXTENSIONS.split(",")
-    .map(x => x.trim().toLowerCase())
-    .filter(Boolean)
-);
+const YTDLP_DELAY_MIN = Number(YTDLP_DELAY_MIN_SECONDS);
+const YTDLP_DELAY_MAX = Number(YTDLP_DELAY_MAX_SECONDS);
 
 const LEVEL = { debug: 10, info: 20, warn: 30, error: 40 };
 const CURRENT_LEVEL = LEVEL[String(LOG_LEVEL).toLowerCase()] ?? 20;
@@ -43,8 +47,16 @@ if (!MONGODB_URI) throw new Error("Missing MONGODB_URI in .env");
 if (!Number.isFinite(INTERVAL) || INTERVAL < 1000) {
   throw new Error("CHECK_INTERVAL_MS must be at least 1000");
 }
+if (!Number.isFinite(YTDLP_DELAY_MIN) || !Number.isFinite(YTDLP_DELAY_MAX) || YTDLP_DELAY_MIN < 0 || YTDLP_DELAY_MAX < YTDLP_DELAY_MIN) {
+  throw new Error("YTDLP delay settings must be non-negative and max must be >= min");
+}
 
 const client = new MongoClient(MONGODB_URI);
+const execFileAsync = promisify(execFile);
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 let collection;
 let stopping = false;
@@ -193,6 +205,7 @@ async function getVideos() {
 
   let page = 0;
   let expectedTotal = null;
+  let maxHitsReached = false;
 
   while (!stopping) {
     if (visited.has(page)) break;
@@ -205,6 +218,7 @@ async function getVideos() {
     const { batch, pagination } = unpackPage(data);
 
     if (pagination) {
+      maxHitsReached ||= pagination.max_hits === true;
       const total = Number(pagination.total_hits);
 
       if (Number.isFinite(total) && total >= 0) {
@@ -270,14 +284,32 @@ async function getVideos() {
     expectedTotal !== null &&
     byId.size < expectedTotal
   ) {
-    log(
-      "warn",
-      `API reports ${expectedTotal} videos; collected ${byId.size}. ` +
-      "Check pagination."
-    );
+    throw new Error(`TubeArchivist pagination incomplete: expected ${expectedTotal} videos, collected ${byId.size}; refusing stale-record cleanup.`);
   }
 
+  if (maxHitsReached) {
+    throw new Error("TubeArchivist reports the result limit was reached; refusing stale-record cleanup.");
+  }
+
+  if (stopping) throw new Error("TubeArchivist scan interrupted; refusing stale-record cleanup.");
+
   return [...byId.values()];
+}
+
+async function removeRecordsMissingFromTubeArchivist(videos) {
+  const youtubeIds = [...new Set(videos.map(video => video.youtube_id || video.id).filter(validId))];
+  if (!youtubeIds.length) {
+    throw new Error("TubeArchivist returned no valid video IDs; refusing to delete MongoDB records.");
+  }
+
+  const result = await collection.deleteMany({
+    youtubeId: {
+      $type: "string",
+      $regex: /^[A-Za-z0-9_-]{11}$/,
+      $nin: youtubeIds
+    }
+  });
+  log("info", `Removed ${result.deletedCount} MongoDB video record(s) no longer present in TubeArchivist.`);
 }
 
 // ============================================================
@@ -287,31 +319,40 @@ async function getVideos() {
 function normalize(video) {
   const youtubeId = video.youtube_id || video.id;
   const raw = video.date_downloaded;
+  let dateDownloaded = null;
+  let downloadedAt = null;
 
-  if (
-    !validId(youtubeId) ||
-    raw === null ||
-    raw === undefined ||
-    raw === ""
-  ) {
-    return null;
+  if (raw !== null && raw !== undefined && raw !== "") {
+    dateDownloaded = Number(raw);
+    downloadedAt = new Date(dateDownloaded * 1000);
+    if (!Number.isFinite(dateDownloaded) || dateDownloaded <= 0 || Number.isNaN(downloadedAt.getTime())) {
+      dateDownloaded = null;
+      downloadedAt = null;
+    }
   }
 
-  const dateDownloaded = Number(raw);
-  const downloadedAt = new Date(dateDownloaded * 1000);
-
-  if (
-    !Number.isFinite(dateDownloaded) ||
-    dateDownloaded <= 0 ||
-    Number.isNaN(downloadedAt.getTime())
-  ) {
-    return null;
+  const mediaUrl = video.media_url || video.mediaUrl || "";
+  let mediaPath = null;
+  if (typeof mediaUrl === "string" && mediaUrl) {
+    try {
+      const pathname = mediaUrl.startsWith("http") ? new URL(mediaUrl).pathname : mediaUrl;
+      const parts = pathname.replace(/\\/g, "/").split("/").filter(Boolean);
+      const filename = parts.at(-1) || "";
+      if (filename.startsWith(`${youtubeId}.`) && parts.length >= 2) {
+        // TubeArchivist exposes media_url as /youtube/<channel-id>/<video-id>.<ext>.
+        mediaPath = path.posix.join(parts.at(-2), filename);
+      }
+    } catch {
+      mediaPath = null;
+    }
   }
 
+  if (!validId(youtubeId) || (!downloadedAt && !mediaPath)) return null;
   return {
     youtubeId,
     dateDownloaded,
-    downloadedAt
+    downloadedAt,
+    mediaPath
   };
 }
 
@@ -326,6 +367,7 @@ async function syncNewRecords() {
   );
 
   const videos = await getVideos();
+  await removeRecordsMissingFromTubeArchivist(videos);
 
   let details = 0;
   let saved = 0;
@@ -348,7 +390,8 @@ async function syncNewRecords() {
         projection: {
           _id: 1,
           dateDownloaded: 1,
-          downloadedAt: 1
+          downloadedAt: 1,
+          mediaPath: 1
         }
       }
     );
@@ -359,7 +402,9 @@ async function syncNewRecords() {
         existing.dateDownloaded != null
       );
 
-    if (hasTimestamp) {
+    const hasMediaPath = Boolean(existing?.mediaPath);
+
+    if (hasTimestamp && hasMediaPath) {
       log(
         "debug",
         `Timestamp already stored for ${id}; skipping detail request.`
@@ -381,19 +426,25 @@ async function syncNewRecords() {
       if (!normalized) {
         log(
           "warn",
-          `${id}: date_downloaded missing or invalid; retrying later.`
+          `${id}: timestamp and media URL are missing or invalid; retrying later.`
         );
         skipped++;
         continue;
       }
 
+      const fields = {};
+      if (!hasTimestamp && normalized.downloadedAt) {
+        fields.dateDownloaded = normalized.dateDownloaded;
+        fields.downloadedAt = normalized.downloadedAt;
+      }
+      if (!hasMediaPath && normalized.mediaPath) {
+        fields.mediaPath = normalized.mediaPath;
+      }
+
       await collection.updateOne(
         { youtubeId: id },
         {
-          $set: {
-            dateDownloaded: normalized.dateDownloaded,
-            downloadedAt: normalized.downloadedAt
-          },
+          $set: fields,
           $setOnInsert: {
             youtubeId: id,
             nfoProcessed: false,
@@ -405,11 +456,7 @@ async function syncNewRecords() {
 
       saved++;
 
-      log(
-        "info",
-        `Stored timestamp for ${id}: ` +
-        normalized.downloadedAt.toISOString()
-      );
+      log("info", `Enriched ${id}: ${Object.keys(fields).join(", ")}`);
     } catch (error) {
       failed++;
       log("error", `Timestamp sync failed for ${id}: ${error.message}`);
@@ -423,129 +470,6 @@ async function syncNewRecords() {
     skipped,
     failed
   });
-}
-
-// ============================================================
-// FIND YOUTUBE ID IN FILENAME OR INFO.JSON
-// ============================================================
-
-function extractId(filename) {
-  const stem = path.parse(filename).name;
-
-  if (validId(stem)) return stem;
-
-  const matches = [
-    ...stem.matchAll(/\[([A-Za-z0-9_-]{11})\]/g)
-  ];
-
-  return matches.length === 1 ? matches[0][1] : null;
-}
-
-async function idFromInfo(infoPath) {
-  try {
-    const info = JSON.parse(
-      await fs.readFile(infoPath, "utf8")
-    );
-
-    const id = info.id || info.youtube_id || info.youtubeId;
-
-    return validId(id) ? id : null;
-  } catch {
-    return null;
-  }
-}
-
-// ============================================================
-// SEARCH ONLY FOR VIDEOS THAT NEED A PATH
-// ============================================================
-
-async function locateVideos(requested) {
-  const found = new Map();
-
-  if (!requested.size) return found;
-
-  let directories = 0;
-  let videoFiles = 0;
-
-  log(
-    "info",
-    `Searching media tree for ${requested.size} video(s) needing paths.`
-  );
-
-  async function walk(directory) {
-    if (stopping || found.size >= requested.size) return;
-
-    let entries;
-
-    try {
-      entries = await fs.readdir(
-        directory,
-        { withFileTypes: true }
-      );
-    } catch (error) {
-      log(
-        "warn",
-        `Cannot read directory ${directory}: ${error.message}`
-      );
-      return;
-    }
-
-    directories++;
-
-    for (const entry of entries) {
-      if (stopping || found.size >= requested.size) return;
-
-      const fullPath = path.join(directory, entry.name);
-
-      if (entry.isDirectory()) {
-        await walk(fullPath);
-        continue;
-      }
-
-      if (!entry.isFile()) continue;
-
-      const extension = path.extname(entry.name).toLowerCase();
-
-      if (!EXTENSIONS.has(extension)) continue;
-
-      videoFiles++;
-
-      let id = extractId(entry.name);
-
-      if (!id) {
-        id = await idFromInfo(
-          path.join(
-            directory,
-            `${path.parse(entry.name).name}.info.json`
-          )
-        );
-      }
-
-      if (
-        id &&
-        requested.has(id) &&
-        !found.has(id)
-      ) {
-        found.set(id, fullPath);
-
-        log(
-          "info",
-          `Located ${id}: ${relativeMediaPath(fullPath)}`
-        );
-      }
-    }
-  }
-
-  await walk(ROOT);
-
-  log("info", "Path search summary", {
-    directories,
-    videoFiles,
-    found: found.size,
-    requested: requested.size
-  });
-
-  return found;
 }
 
 // ============================================================
@@ -591,27 +515,187 @@ function xmlEscape(value) {
     .replace(/'/g, "&apos;");
 }
 
-function createNfo(id, date) {
+async function getVideoMetadata(id, mediaPath) {
+  const infoPath = `${mediaPath.slice(0, mediaPath.length - path.extname(mediaPath).length)}.info.json`;
+
+  try {
+    const info = JSON.parse(await fs.readFile(infoPath, "utf8"));
+    if (info.id === id && info.title) {
+      const base = infoPath.slice(0, -".info.json".length);
+      const hasThumbnail = await Promise.any(
+        ["jpg", "webp", "png", "jpeg"].map(extension => fs.access(`${base}.${extension}`))
+      ).then(() => true, () => false);
+      if (hasThumbnail) return info;
+    }
+  } catch {
+    // Fetch metadata below when no usable local yt-dlp JSON exists.
+  }
+
+  try {
+    const waitSeconds = YTDLP_DELAY_MIN + Math.random() * (YTDLP_DELAY_MAX - YTDLP_DELAY_MIN);
+    log("info", `Waiting ${waitSeconds.toFixed(1)}s before yt-dlp request for ${id}.`);
+    await delay(waitSeconds * 1000);
+    const { stdout } = await execFileAsync("yt-dlp", [
+      "--skip-download",
+      "--no-warnings",
+      "--no-progress",
+      "--write-info-json",
+      "--write-thumbnail",
+      "--convert-thumbnails", "jpg",
+      "--sleep-requests", YTDLP_SLEEP_REQUESTS,
+      "--sleep-interval", "2",
+      "--max-sleep-interval", "5",
+      "--retries", YTDLP_RETRIES,
+      "--extractor-retries", YTDLP_RETRIES,
+      "--retry-sleep", YTDLP_RETRY_SLEEP_SECONDS,
+      "--limit-rate", "2M",
+      "--output", mediaPath.slice(0, mediaPath.length - path.extname(mediaPath).length),
+      `https://www.youtube.com/watch?v=${id}`
+    ], { timeout: 120000, maxBuffer: 10 * 1024 * 1024 });
+    void stdout;
+    return JSON.parse(await fs.readFile(infoPath, "utf8"));
+  } catch (error) {
+    throw new Error(`Metadata fetch failed for ${id}: ${error.message}`);
+  }
+}
+
+async function makeJpg(source, destination) {
+  try {
+    await fs.access(destination);
+    return true;
+  } catch {
+    // Convert the first available downloaded thumbnail below.
+  }
+  for (const extension of ["webp", "png", "jpeg", "jpg"]) {
+    const input = `${source}.${extension}`;
+    try {
+      await fs.access(input);
+      await execFileAsync("ffmpeg", ["-y", "-i", input, "-frames:v", "1", destination], {
+        timeout: 60000,
+        maxBuffer: 2 * 1024 * 1024
+      });
+      return true;
+    } catch (error) {
+      if (error.code !== "ENOENT") log("warn", `Thumbnail conversion failed: ${error.message}`);
+    }
+  }
+  return false;
+}
+
+function createChannelNfo(metadata, channelId) {
+  const name = metadata.channel || metadata.uploader || channelId;
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<tvshow>\n  <title>${xmlEscape(name)}</title>\n  <sorttitle>${xmlEscape(name)}</sorttitle>\n  <plot>${xmlEscape(metadata.channel_description || "")}</plot>\n  <studio>YouTube</studio>\n  <uniqueid type="youtube" default="true">${xmlEscape(channelId)}</uniqueid>\n  <genre>YouTube</genre>\n</tvshow>\n`;
+}
+
+async function ensureChannelFiles(folder, metadata, videoBase) {
+  const channelId = metadata.channel_id || metadata.uploader_id;
+  if (!channelId) return;
+  const channelNfo = path.join(folder, "tvshow.nfo");
+  try {
+    await fs.access(channelNfo);
+  } catch {
+    await fs.writeFile(channelNfo, createChannelNfo(metadata, channelId), { flag: "wx" });
+    log("info", `Created channel NFO: ${relativeMediaPath(channelNfo)}`);
+  }
+  const folderJpg = path.join(folder, "folder.jpg");
+  // yt-dlp's video thumbnail is used as a fallback channel image when no
+  // channel avatar was supplied alongside the downloaded media.
+  if (await makeJpg(videoBase, folderJpg)) {
+    log("info", `Ensured channel artwork: ${relativeMediaPath(folderJpg)}`);
+  }
+}
+
+function getCurrentIndianMonthDay() {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata", month: "2-digit", day: "2-digit"
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return Number(`${values.month}${values.day}`);
+}
+
+function readSeasonEpisode(xml) {
+  const season = Number(xml.match(/<season\b[^>]*>\s*(\d+)\s*<\/season>/i)?.[1]);
+  const episode = Number(xml.match(/<episode\b[^>]*>\s*(\d+)\s*<\/episode>/i)?.[1]);
+  return {
+    season: Number.isInteger(season) && season >= 0 ? season : null,
+    episode: Number.isInteger(episode) && episode > 0 ? episode : null
+  };
+}
+
+async function getEpisodeNumber(folderPath, nfoPath, season) {
+  try {
+    const existing = readSeasonEpisode(await fs.readFile(nfoPath, "utf8"));
+    if (existing.season === season && existing.episode) return existing.episode;
+  } catch {
+    // Missing, unreadable, or malformed NFO files are safely ignored.
+  }
+
+  let filenames;
+  try {
+    filenames = await fs.readdir(folderPath);
+  } catch {
+    return 1;
+  }
+
+  let highestEpisode = 0;
+  for (const filename of filenames) {
+    if (!filename.toLowerCase().endsWith(".nfo")) continue;
+    const candidatePath = path.join(folderPath, filename);
+    if (candidatePath === nfoPath) continue;
+    try {
+      const candidate = readSeasonEpisode(await fs.readFile(candidatePath, "utf8"));
+      if (candidate.season === season && candidate.episode) {
+        highestEpisode = Math.max(highestEpisode, candidate.episode);
+      }
+    } catch {
+      // Ignore malformed or unreadable NFO files.
+    }
+  }
+  return highestEpisode + 1;
+}
+
+async function assignSeasonEpisode(folderPath, nfoPath, existingXml = "") {
+  const existing = readSeasonEpisode(existingXml);
+  if (existing.season !== null && existing.episode !== null) return existing;
+  const season = existing.season ?? getCurrentIndianMonthDay();
+  return { season, episode: await getEpisodeNumber(folderPath, nfoPath, season) };
+}
+
+function createNfo(id, date, metadata = {}, season, episode) {
+  const title = metadata.title || id;
+  const description = metadata.description || "";
+  const channel = metadata.channel || metadata.uploader || "";
+  const uploadDate = /^\d{8}$/.test(metadata.upload_date || "")
+    ? `${metadata.upload_date.slice(0, 4)}-${metadata.upload_date.slice(4, 6)}-${metadata.upload_date.slice(6, 8)}`
+    : "";
+  const year = uploadDate ? uploadDate.slice(0, 4) : "";
+  const categories = [...new Set(Array.isArray(metadata.categories) ? metadata.categories : [])];
+  const tags = [...new Set(Array.isArray(metadata.tags) ? metadata.tags : [])];
+  const runtime = Number(metadata.duration);
+  const genres = categories.map(value => `  <genre>${xmlEscape(value)}</genre>`).join("\n");
+  const tagXml = tags.map(value => `  <tag>${xmlEscape(value)}</tag>`).join("\n");
+
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <episodedetails>
-  <title>${xmlEscape(id)}</title>
-  <dateadded>${formatNfoDate(date)}</dateadded>
-  <uniqueid type="youtube" default="true">${id}</uniqueid>
+  <title>${xmlEscape(title)}</title>
+  <originaltitle>${xmlEscape(title)}</originaltitle>
+  <sorttitle>${xmlEscape(title)}</sorttitle>
+  <plot>${xmlEscape(description)}</plot>
+  <outline>${xmlEscape(description)}</outline>
+  <studio>${xmlEscape(channel)}</studio>
+  <aired>${uploadDate}</aired>
+  <premiered>${uploadDate}</premiered>
+  <dateadded>${typeof date === "string" ? xmlEscape(date) : formatNfoDate(date)}</dateadded>
+  <year>${year}</year>
+  <season>${season}</season>
+  <episode>${episode}</episode>
+${Number.isFinite(runtime) && runtime > 0 ? `  <runtime>${Math.floor(runtime / 60)}</runtime>\n` : ""}  <uniqueid type="youtube" default="true">${xmlEscape(id)}</uniqueid>
+${genres}${genres && tagXml ? "\n" : ""}${tagXml}${genres || tagXml ? "\n" : ""}  <lockdata>false</lockdata>
 </episodedetails>
 `;
 }
 
-function updateNfo(xml, date) {
-  const tag = `<dateadded>${formatNfoDate(date)}</dateadded>`;
-  const pattern = /<dateadded\b[^>]*>[\s\S]*?<\/dateadded>/i;
-
-  if (pattern.test(xml)) {
-    return {
-      ok: true,
-      content: xml.replace(pattern, tag)
-    };
-  }
-
+function updateNfo(xml, date, season, episode, updateDate) {
   const root = /<([A-Za-z_][\w:.-]*)(?:\s[^>]*)?>/.exec(xml);
 
   if (!root) {
@@ -621,23 +705,35 @@ function updateNfo(xml, date) {
     };
   }
 
-  const at = root.index + root[0].length;
-
-  return {
-    ok: true,
-    content:
-      xml.slice(0, at) +
-      "\n  " +
-      tag +
-      xml.slice(at)
-  };
+  let content = xml;
+  const values = { season, episode };
+  if (updateDate) values.dateadded = formatNfoDate(date);
+  for (const [name, value] of Object.entries(values)) {
+    const tag = `<${name}>${xmlEscape(value)}</${name}>`;
+    const pattern = new RegExp(`<${name}\\b[^>]*>[\\s\\S]*?<\\/${name}>`, "i");
+    if (pattern.test(content)) {
+      const current = content.match(pattern)?.[0];
+      const currentValue = current?.replace(new RegExp(`^<${name}\\b[^>]*>|<\\/${name}>$`, "gi"), "").trim();
+      if (name === "season" || name === "episode") {
+        if (Number(currentValue) === Number(value)) continue;
+      } else if (currentValue === String(value)) {
+        continue;
+      }
+      content = content.replace(pattern, tag);
+    } else {
+      const currentRoot = /<([A-Za-z_][\w:.-]*)(?:\s[^>]*)?>/.exec(content);
+      const at = currentRoot.index + currentRoot[0].length;
+      content = content.slice(0, at) + `\n  ${tag}` + content.slice(at);
+    }
+  }
+  return { ok: true, content };
 }
 
 // ============================================================
 // PROCESS ONE VIDEO AND SAVE ITS PATHS
 // ============================================================
 
-async function processRecord(record, locatedPath = null) {
+async function processRecord(record) {
   const id = record.youtubeId;
   const date = dateFor(record);
 
@@ -658,7 +754,7 @@ async function processRecord(record, locatedPath = null) {
       );
     }
 
-    media = locatedPath || null;
+    media = null;
   }
 
   if (!media || !(await isFile(media))) {
@@ -677,6 +773,8 @@ async function processRecord(record, locatedPath = null) {
   );
 
   const nfoPath = relativeMediaPath(nfo);
+  const videoBase = path.join(path.dirname(media), path.basename(media, path.extname(media)));
+  const metadata = DRY ? null : await getVideoMetadata(id, media);
 
   let old = null;
 
@@ -686,29 +784,32 @@ async function processRecord(record, locatedPath = null) {
     if (error.code !== "ENOENT") throw error;
   }
 
+  const numbering = await assignSeasonEpisode(path.dirname(nfo), nfo, old || "");
   let result;
 
   if (old !== null) {
-    if (!OVERWRITE) {
-      log("info", `Preserving existing NFO: ${nfoPath}`);
-      result = "preserved";
+    if (REGENERATE) {
+      if (DRY) {
+        log("info", `[DRY RUN] Would regenerate ${nfoPath} with season=${numbering.season}, episode=${numbering.episode}`);
+        result = "would-update";
+      } else {
+        const oldDateAdded = old.match(/<dateadded\b[^>]*>([\s\S]*?)<\/dateadded>/i)?.[1]?.trim();
+        await fs.writeFile(nfo, createNfo(id, oldDateAdded || date, metadata, numbering.season, numbering.episode), "utf8");
+        log("info", `Regenerated NFO: ${nfoPath}`);
+        result = "updated";
+      }
     } else {
-      const updated = updateNfo(old, date);
-
+      const updated = updateNfo(old, date, numbering.season, numbering.episode, OVERWRITE);
       if (!updated.ok) {
         log("warn", `Cannot safely edit ${nfoPath}: ${updated.reason}`);
         return "invalid-nfo";
       }
 
       if (updated.content === old) {
-        log("debug", `NFO date already correct: ${nfoPath}`);
+        log("debug", `NFO already has dateadded and episode numbers: ${nfoPath}`);
         result = "unchanged";
       } else if (DRY) {
-        log(
-          "info",
-          `[DRY RUN] Would update ${nfoPath}; ` +
-          `dateadded=${formatNfoDate(date)}`
-        );
+        log("info", `[DRY RUN] Would update ${nfoPath}; season=${numbering.season}, episode=${numbering.episode}`);
         result = "would-update";
       } else {
         await fs.writeFile(nfo, updated.content, "utf8");
@@ -717,17 +818,13 @@ async function processRecord(record, locatedPath = null) {
       }
     }
   } else if (DRY) {
-    log(
-      "info",
-      `[DRY RUN] Would create ${nfoPath}; ` +
-      `dateadded=${formatNfoDate(date)}`
-    );
+    log("info", `[DRY RUN] Would create ${nfoPath}; dateadded=${formatNfoDate(date)}, season=${numbering.season}, episode=${numbering.episode}`);
     result = "would-create";
   } else {
     try {
       await fs.writeFile(
         nfo,
-        createNfo(id, date),
+        createNfo(id, date, metadata, numbering.season, numbering.episode),
         { encoding: "utf8", flag: "wx" }
       );
 
@@ -742,6 +839,11 @@ async function processRecord(record, locatedPath = null) {
     }
   }
 
+  if (!DRY && metadata) {
+    await makeJpg(videoBase, `${videoBase}.jpg`);
+    await ensureChannelFiles(path.dirname(media), metadata, videoBase);
+  }
+
   // Store relative paths so host mount changes do not break the DB.
   const fields = {
     mediaPath,
@@ -749,17 +851,21 @@ async function processRecord(record, locatedPath = null) {
     lastPathCheckAt: new Date()
   };
 
+  const thumbnailExists = DRY || await isFile(`${videoBase}.jpg`);
+  const channelNfoExists = DRY || !metadata?.channel_id && !metadata?.uploader_id || await isFile(path.join(path.dirname(media), "tvshow.nfo"));
   const completed = [
     "preserved",
     "unchanged",
     "updated",
     "created"
-  ].includes(result);
+  ].includes(result) && thumbnailExists && channelNfoExists;
 
   if (!DRY && completed) {
     fields.nfoProcessed = true;
     fields.nfoProcessedAt = new Date();
     fields.nfoStatus = result;
+    fields.thumbnailStatus = thumbnailExists ? "completed" : "pending";
+    fields.channelStatus = channelNfoExists ? "completed" : "pending";
   } else if (DRY) {
     fields.nfoProcessed = false;
     fields.nfoStatus = "dry-run";
@@ -780,47 +886,31 @@ async function processRecord(record, locatedPath = null) {
 async function processPending() {
   log("info", "Querying MongoDB for pending NFO work...");
 
+  const pendingClauses = [
+    {
+      $or: [
+        { downloadedAt: { $exists: true, $ne: null } },
+        { dateDownloaded: { $exists: true, $ne: null } }
+      ]
+    }
+  ];
+  if (!REGENERATE) {
+    pendingClauses.push({
+      $or: [
+        { nfoProcessed: { $ne: true } },
+        { mediaPath: { $exists: false } },
+        { mediaPath: null }
+      ]
+    });
+  }
   const pending = await collection.find({
     youtubeId: { $exists: true, $ne: null },
-    $and: [
-      {
-        $or: [
-          { nfoProcessed: { $ne: true } },
-          { mediaPath: { $exists: false } },
-          { mediaPath: null }
-        ]
-      },
-      {
-        $or: [
-          { downloadedAt: { $exists: true, $ne: null } },
-          { dateDownloaded: { $exists: true, $ne: null } }
-        ]
-      }
-    ]
+    $and: pendingClauses
   }).toArray();
 
   log("info", `Pending records found: ${pending.length}`);
 
-  const requested = new Set();
-  const usablePaths = new Map();
-
-  for (const record of pending) {
-    const stored = absoluteMediaPath(record.mediaPath);
-
-    if (stored && await isFile(stored)) {
-      usablePaths.set(record.youtubeId, stored);
-    } else {
-      requested.add(record.youtubeId);
-    }
-  }
-
-  log(
-    "info",
-    `Stored paths valid=${usablePaths.size}; ` +
-    `path lookup required=${requested.size}`
-  );
-
-  const located = await locateVideos(requested);
+  log("info", "Resolving media files from MongoDB mediaPath values.");
 
   const stats = {
     created: 0,
@@ -853,12 +943,7 @@ async function processPending() {
     try {
       log("info", `Processing video ${record.youtubeId}`);
 
-      const result = await processRecord(
-        record,
-        usablePaths.get(record.youtubeId) ||
-          located.get(record.youtubeId) ||
-          null
-      );
+      const result = await processRecord(record);
 
       if (statMap[result]) {
         stats[statMap[result]]++;
